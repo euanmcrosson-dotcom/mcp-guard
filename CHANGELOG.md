@@ -4,6 +4,23 @@ All notable changes to mcp-guard are documented here. Format inspired
 by [Keep a Changelog](https://keepachangelog.com/); versioning follows
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **PyPI publishing was silently dead since v0.5.3.** `publish.yml` ran on
+  `release: published`, but since v0.5.3 the GitHub release is created by
+  `release.yml` with `GITHUB_TOKEN`, and GitHub never starts workflows from
+  `GITHUB_TOKEN`-caused events. No publish run happened for v0.5.3–v0.5.7, so
+  `pip install mcp-guardrails` stayed on 0.5.2, which is **still vulnerable to
+  the 0.5.7 list/dict deny bypass**. `publish.yml` now triggers on the `v*`
+  tag push (same as `release.yml`), builds from the tag, refuses to upload on
+  a tag/`pyproject`/`__version__` mismatch, runs the test suite against the
+  built wheel, and fails, instead of warning, when the PyPI token is missing.
+  Existing tags can be republished via `workflow_dispatch` with `tag=vX.Y.Z`.
+- `mcp-guard --version` reported `0.5.6` on 0.5.7: `cli.py` carried its own
+  hardcoded copy of the version. It now reads `mcp_guard.__version__`.
+
 ## [0.5.7] — 2026-05-28
 
 ### Security

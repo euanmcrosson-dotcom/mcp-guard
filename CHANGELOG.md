@@ -6,6 +6,27 @@ by [Keep a Changelog](https://keepachangelog.com/); versioning follows
 
 ## [Unreleased]
 
+## [0.5.8] — 2026-12-20
+
+### Security
+
+- **Closed a fail-open in how the CLI reads policy files.** Double quotes were
+  kept as part of the value, so `value: "@evil.com"` never matched, and neither
+  did a double-quoted `tool:`. Numbers were read as text, so `length_gt` and
+  `length_lt` rules never fired, even in files written by `to_yaml()`. In each
+  case the rule silently allowed the call. Policies built in Python and passed
+  to `evaluate()` were not affected.
+- A policy file that can't be read is now an error (exit 1, no decision, with
+  the line number) instead of having the unreadable lines skipped. Exit codes
+  0 (allowed) and 2 (denied) are unchanged.
+
+### Changed
+
+- Unquoted `5`, `true` and `[a, b]` now load as a number, boolean and list for
+  `equals`, `in` and their `not_` forms, as in standard YAML. Quote the value
+  to compare against text. Trailing `# comments` are ignored.
+- `to_yaml()` quotes strings that would otherwise read back as another type.
+
 ### Fixed
 
 - **PyPI publishing was silently dead since v0.5.3.** `publish.yml` ran on

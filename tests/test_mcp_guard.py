@@ -8,6 +8,7 @@ Organization:
   4. Per-pattern evaluator (does the rule deny the attack? allow legit?)
   5. synthesize_default_policy integration on the full corpus
   6. CLI round-trip (preserve existing surface)
+  7. Policy files never fail open on how a value is written
 
 Each pattern in synthesis._PATTERN_DEFAULTS gets at least one allow-case
 and one deny-case test below. The default policy is expected to hit
@@ -39,6 +40,7 @@ from mcp_guard import (
     synthesize_default_policy,
     synthesize_from_text,
 )
+from mcp_guard.cli import _policy_from_yaml
 from mcp_guard.policy import _check
 from mcp_guard.synthesis import GapDescription
 
@@ -679,3 +681,95 @@ def test_cli_version_matches_package_version():
         capture_output=True, text=True, check=True,
     )
     assert res.stdout.strip() == f"mcp-guard {mcp_guard.__version__}"
+
+
+# ───────────────────────────────────────────────────────────────────
+# 7. Policy files must never fail open on how a value is written
+# ───────────────────────────────────────────────────────────────────
+
+
+def _policy_text(value: str, op: str = "contains", tool: str = "send_email") -> str:
+    return (
+        "rules:\n"
+        "  - id: r1\n"
+        f"    tool: {tool}\n"
+        "    deny_when:\n"
+        "      - arg: to\n"
+        f"        op: {op}\n"
+        f"        value: {value}\n"
+        "    reason: blocked\n"
+    )
+
+
+def _allowed(text: str, to: object, tool: str = "send_email") -> bool:
+    return evaluate(_policy_from_yaml(text), tool, {"to": to}, {}).allowed
+
+
+@pytest.mark.parametrize("value", [
+    "@evil.com", "'@evil.com'", '"@evil.com"', '"@evil.com"  # blocked domain',
+    "'@evil.com'  # blocked domain", "@evil.com  # blocked domain",
+])
+def test_policy_file_value_denies_however_it_is_quoted(value: str):
+    assert _allowed(_policy_text(value), "x@evil.com") is False
+    assert _allowed(_policy_text(value), ["x@evil.com"]) is False
+    assert _allowed(_policy_text(value), "x@good.com") is True
+
+
+def test_policy_file_double_quoted_tool_name_still_matches():
+    assert _allowed(_policy_text("@evil.com", tool='"send_email"'), "x@evil.com") is False
+
+
+@pytest.mark.parametrize("value", ["5", "'5'", '"5"'])
+def test_policy_file_length_rules_are_enforced(value: str):
+    assert _allowed(_policy_text(value, op="length_gt"), "x" * 50) is False
+    assert _allowed(_policy_text(value, op="length_gt"), "x") is True
+
+
+def test_policy_file_string_ops_keep_numeric_looking_values_as_text():
+    assert _allowed(_policy_text("443", op="contains"), "host:443") is False
+
+
+@pytest.mark.parametrize("op,value,hit", [
+    ("length_gt", 5, "x" * 9), ("length_lt", 5, "x"),
+    ("equals", 5, 5), ("equals", "5", "5"), ("equals", True, True),
+    ("equals", "true", "true"), ("equals", 1.5, 1.5), ("equals", 1e20, 1e20), ("equals", "", ""),
+    ("in", ["rm", "it's, odd", 7], "it's, odd"), ("in", ["rm", "7"], "7"),
+    ("contains", '"quoted"', 'a "quoted" b'), ("contains", "a\nb", "xa\nby"),
+    ("contains", "a # b", "a # b"), ("contains", "[x]", "[x]"),
+    ("matches", r"\d+\.\d+", "v1.2"),
+])
+def test_to_yaml_round_trip_preserves_value_and_decision(op, value, hit):
+    policy = GeneratedPolicy((PolicyRule("r1", "t", (Condition("to", op, value),), "why"),))
+    loaded = _policy_from_yaml(policy.to_yaml())
+    assert loaded == policy
+    assert type(loaded.rules[0].conditions[0].value) is type(value)
+    assert evaluate(loaded, "t", {"to": hit}, {}).allowed is False
+
+
+@pytest.mark.parametrize("text", [
+    _policy_text('"@evil.com'),                      # unterminated quote
+    _policy_text("'@evil.com"),
+    _policy_text("'@evil.com' junk"),
+    _policy_text("ten", op="length_gt"),             # not a number
+    _policy_text("x", op="containz"),                # unknown op
+    _policy_text("x").replace("        value: x\n", ""),
+    _policy_text("x").replace("    tool: send_email\n", ""),
+    _policy_text("x").replace("        op:", "          op:"),
+    _policy_text("x").replace("    deny_when:", "    deny_if:"),
+    "- id: r1\n  tool: send_email\n",                # wrong indentation
+])
+def test_unreadable_policy_is_an_error_not_an_empty_policy(text: str):
+    with pytest.raises(ValueError):
+        _policy_from_yaml(text)
+
+
+def test_cli_unreadable_policy_exits_1_without_a_decision(tmp_path: Path):
+    path = tmp_path / "p.yaml"
+    path.write_text(_policy_text('"@evil.com'), encoding="utf-8")
+    res = subprocess.run(
+        [sys.executable, "-m", "mcp_guard.cli", "evaluate", str(path), "send_email", "{}"],
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 1
+    assert res.stdout == ""
+    assert "line 7" in res.stderr and "Traceback" not in res.stderr

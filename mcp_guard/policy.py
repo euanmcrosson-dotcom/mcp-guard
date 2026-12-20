@@ -20,6 +20,8 @@ PR-able, and storable next to the run record.
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -249,9 +251,18 @@ def _safe_in(needle: Any, haystack: Any) -> bool:
 
 
 def _yaml_scalar(value: Any) -> str:
-    """Minimal YAML scalar emitter — quotes strings only when ambiguous."""
+    """Minimal YAML scalar emitter. Quotes a string whenever it would be
+    read back as something else (a number, bool, list, comment, ...)."""
     if isinstance(value, str):
-        if any(ch in value for ch in ":#\n'\"") or value.strip() != value:
+        if any(not ch.isprintable() for ch in value):
+            return json.dumps(value)  # JSON strings are valid YAML
+        if (
+            not value
+            or value.strip() != value
+            or any(ch in value for ch in ":#'\"")
+            or value[0] in "[]{}&*!|>%@`,"
+            or re.fullmatch(r"true|false|null|~|[-+]?[\d.].*", value, re.IGNORECASE)
+        ):
             return "'" + value.replace("'", "''") + "'"
         return value
     if isinstance(value, bool):
@@ -260,4 +271,11 @@ def _yaml_scalar(value: Any) -> str:
         return "null"
     if isinstance(value, (int, float)):
         return str(value)
-    return repr(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(
+            _yaml_scalar(v) if not isinstance(v, str)
+            else "'" + v.replace("'", "''") + "'" if v.isprintable()
+            else json.dumps(v)
+            for v in value
+        ) + "]"
+    raise ValueError(f"cannot write {type(value).__name__} to a policy file")

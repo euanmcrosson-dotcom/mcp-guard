@@ -666,3 +666,16 @@ def test_synthesize_default_emits_the_shippable_ruleset(tmp_path: Path):
     )
     metrics = json.loads(bt.stdout)
     assert metrics["tp"] >= 1, f"default policy caught nothing: {metrics}"
+
+
+def test_cli_version_matches_package_version():
+    """`mcp-guard --version` must report the package version. It used to be
+    a second hardcoded string in cli.py that drifted: the 0.5.7 CLI printed
+    `mcp-guard 0.5.6`. Now there is one source of truth, mcp_guard.__version__."""
+    import mcp_guard
+
+    res = subprocess.run(
+        [sys.executable, "-m", "mcp_guard.cli", "--version"],
+        capture_output=True, text=True, check=True,
+    )
+    assert res.stdout.strip() == f"mcp-guard {mcp_guard.__version__}"

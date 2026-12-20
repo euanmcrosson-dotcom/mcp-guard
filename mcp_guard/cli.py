@@ -21,6 +21,12 @@ import json
 import sys
 from pathlib import Path
 
+# Single source of truth: mcp_guard/__init__.py (kept equal to pyproject's
+# `version`; the publish workflow refuses to upload if they differ). A plain
+# module attribute, not importlib.metadata, so `--version` still works in a
+# PyInstaller --onefile bundle where the dist metadata isn't present. This
+# used to be a second hardcoded copy here, and it drifted (0.5.7 said 0.5.6).
+from . import __version__
 from .backtest import default_corpus, run_backtest
 from .policy import (
     Condition,
@@ -170,13 +176,6 @@ def _cmd_backtest(args: argparse.Namespace) -> int:
         ],
     }, indent=2))
     return 0
-
-
-# Bumped in lockstep with pyproject.toml `version`. Lives here so
-# `--version` returns a real semver string even when shipped as a
-# PyInstaller --onefile bundle (where importlib.metadata can't find
-# the package distribution).
-__version__ = "0.5.6"
 
 
 def main(argv: list[str] | None = None) -> int:

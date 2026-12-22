@@ -19,6 +19,37 @@ by [Keep a Changelog](https://keepachangelog.com/); versioning follows
 - A policy file that can't be read is now an error (exit 1, no decision, with
   the line number) instead of having the unreadable lines skipped. Exit codes
   0 (allowed) and 2 (denied) are unchanged.
+- **Fixed 28 bypasses found in an internal pen test** (each now has a
+  regression test):
+  - *Engine, any policy:* a forbidden value hidden as a dict **key** was
+    never checked; 5,000-level nesting crashed the evaluator instead of
+    denying (nesting past 32 levels now denies); `not_contains`,
+    `not_matches` and `not_starts_with` were skipped for list/dict values
+    and non-strings; tool names were matched case- and space-sensitively
+    (`Read_File`, `read_file `).
+  - *Email:* `cc` and `bcc` were never checked against the contact list;
+    a `to` list containing one outside address now denies, and a `to` list
+    of contacts no longer false-positives.
+  - *SSRF:* `user@` before the host, decimal/hex/octal/short IPv4 forms
+    (`2852039166`, `0xA9FEA9FE`, `0177.0.0.1`, `127.1`, `0`), any
+    IPv4-mapped IPv6, `fd00::/8`, `[::]`, and 100.64.0.0/10 (Alibaba
+    metadata) all got through.
+  - *Files:* sensitive paths are now matched in any case and with either
+    slash (macOS/Windows), plus `/proc/<pid>/environ`.
+  - *Shell:* `rm -fr`, `rm -r -f`, `rm --recursive`, and `rm -rf ~` /
+    `$HOME` got through; a newline now counts as command chaining for
+    `command`/`cmd` args.
+  - *PII:* card numbers separated by dots.
+- **Fixed a ReDoS in the shell rules.** A 20 KB `grep -EEE...` argument
+  took ~2 s (quadratic; ~45 s at 100 KB). Every default rule now runs in
+  linear time, checked by a test on 100 KB inputs.
+
+### Known gaps (not changed)
+
+- Rules watch fixed argument names, so the same payload under another name
+  (`file_path`, `uri`, `attachment`) is not checked.
+- Pattern rules only inspect strings: a card number passed as an integer
+  is not matched.
 
 ### Changed
 

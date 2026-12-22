@@ -39,7 +39,6 @@ from .policy import (
 )
 from .synthesis import synthesize_default_policy, synthesize_from_text
 
-
 _OPS = frozenset(get_args(Op))
 _STRING_OPS = frozenset({
     "matches", "not_matches", "starts_with", "not_starts_with",

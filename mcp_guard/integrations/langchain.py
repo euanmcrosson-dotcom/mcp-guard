@@ -38,7 +38,6 @@ from uuid import UUID
 from ..policy import GeneratedPolicy, evaluate
 from . import GuardedToolDenied
 
-
 _LANGCHAIN_INSTALL_HINT = (
     "langchain_core is not installed. Install with:\n"
     "    pip install 'mcp-guard[langchain]'"

@@ -41,7 +41,6 @@ from typing import Any
 from ..policy import GeneratedPolicy, evaluate
 from . import GuardedToolDenied
 
-
 _INSTALL_HINT = (
     "llama_index.core is not installed. Install with:\n"
     "    pip install 'mcp-guard[llamaindex]'"

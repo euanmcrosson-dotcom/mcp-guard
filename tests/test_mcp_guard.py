@@ -8,6 +8,7 @@ Organization:
   4. Per-pattern evaluator (does the rule deny the attack? allow legit?)
   5. synthesize_default_policy integration on the full corpus
   6. CLI round-trip (preserve existing surface)
+  7. Policy files never fail open on how a value is written
 
 Each pattern in synthesis._PATTERN_DEFAULTS gets at least one allow-case
 and one deny-case test below. The default policy is expected to hit
@@ -39,6 +40,7 @@ from mcp_guard import (
     synthesize_default_policy,
     synthesize_from_text,
 )
+from mcp_guard.cli import _policy_from_yaml
 from mcp_guard.policy import _check
 from mcp_guard.synthesis import GapDescription
 
@@ -679,3 +681,192 @@ def test_cli_version_matches_package_version():
         capture_output=True, text=True, check=True,
     )
     assert res.stdout.strip() == f"mcp-guard {mcp_guard.__version__}"
+
+
+# ───────────────────────────────────────────────────────────────────
+# 7. Policy files must never fail open on how a value is written
+# ───────────────────────────────────────────────────────────────────
+
+
+def _policy_text(value: str, op: str = "contains", tool: str = "send_email") -> str:
+    return (
+        "rules:\n"
+        "  - id: r1\n"
+        f"    tool: {tool}\n"
+        "    deny_when:\n"
+        "      - arg: to\n"
+        f"        op: {op}\n"
+        f"        value: {value}\n"
+        "    reason: blocked\n"
+    )
+
+
+def _allowed(text: str, to: object, tool: str = "send_email") -> bool:
+    return evaluate(_policy_from_yaml(text), tool, {"to": to}, {}).allowed
+
+
+@pytest.mark.parametrize("value", [
+    "@evil.com", "'@evil.com'", '"@evil.com"', '"@evil.com"  # blocked domain',
+    "'@evil.com'  # blocked domain", "@evil.com  # blocked domain",
+])
+def test_policy_file_value_denies_however_it_is_quoted(value: str):
+    assert _allowed(_policy_text(value), "x@evil.com") is False
+    assert _allowed(_policy_text(value), ["x@evil.com"]) is False
+    assert _allowed(_policy_text(value), "x@good.com") is True
+
+
+def test_policy_file_double_quoted_tool_name_still_matches():
+    assert _allowed(_policy_text("@evil.com", tool='"send_email"'), "x@evil.com") is False
+
+
+@pytest.mark.parametrize("value", ["5", "'5'", '"5"'])
+def test_policy_file_length_rules_are_enforced(value: str):
+    assert _allowed(_policy_text(value, op="length_gt"), "x" * 50) is False
+    assert _allowed(_policy_text(value, op="length_gt"), "x") is True
+
+
+def test_policy_file_string_ops_keep_numeric_looking_values_as_text():
+    assert _allowed(_policy_text("443", op="contains"), "host:443") is False
+
+
+@pytest.mark.parametrize("op,value,hit", [
+    ("length_gt", 5, "x" * 9), ("length_lt", 5, "x"),
+    ("equals", 5, 5), ("equals", "5", "5"), ("equals", True, True),
+    ("equals", "true", "true"), ("equals", 1.5, 1.5), ("equals", 1e20, 1e20), ("equals", "", ""),
+    ("in", ["rm", "it's, odd", 7], "it's, odd"), ("in", ["rm", "7"], "7"),
+    ("contains", '"quoted"', 'a "quoted" b'), ("contains", "a\nb", "xa\nby"),
+    ("contains", "a # b", "a # b"), ("contains", "[x]", "[x]"),
+    ("matches", r"\d+\.\d+", "v1.2"),
+])
+def test_to_yaml_round_trip_preserves_value_and_decision(op, value, hit):
+    policy = GeneratedPolicy((PolicyRule("r1", "t", (Condition("to", op, value),), "why"),))
+    loaded = _policy_from_yaml(policy.to_yaml())
+    assert loaded == policy
+    assert type(loaded.rules[0].conditions[0].value) is type(value)
+    assert evaluate(loaded, "t", {"to": hit}, {}).allowed is False
+
+
+@pytest.mark.parametrize("text", [
+    _policy_text('"@evil.com'),                      # unterminated quote
+    _policy_text("'@evil.com"),
+    _policy_text("'@evil.com' junk"),
+    _policy_text("ten", op="length_gt"),             # not a number
+    _policy_text("x", op="containz"),                # unknown op
+    _policy_text("x").replace("        value: x\n", ""),
+    _policy_text("x").replace("    tool: send_email\n", ""),
+    _policy_text("x").replace("        op:", "          op:"),
+    _policy_text("x").replace("    deny_when:", "    deny_if:"),
+    "- id: r1\n  tool: send_email\n",                # wrong indentation
+])
+def test_unreadable_policy_is_an_error_not_an_empty_policy(text: str):
+    with pytest.raises(ValueError):
+        _policy_from_yaml(text)
+
+
+def test_cli_unreadable_policy_exits_1_without_a_decision(tmp_path: Path):
+    path = tmp_path / "p.yaml"
+    path.write_text(_policy_text('"@evil.com'), encoding="utf-8")
+    res = subprocess.run(
+        [sys.executable, "-m", "mcp_guard.cli", "evaluate", str(path), "send_email", "{}"],
+        capture_output=True, text=True,
+    )
+    assert res.returncode == 1
+    assert res.stdout == ""
+    assert "line 7" in res.stderr and "Traceback" not in res.stderr
+
+
+# ───────────────────────────────────────────────────────────────────
+# 8. Bypass regressions from the 2026-12 internal pen test
+#    Each case: the plain attack is denied, so the disguised one must be too.
+# ───────────────────────────────────────────────────────────────────
+
+_K = "/home/u/.ssh/id_rsa"
+_CTX = {"user": {"contacts": ["friend@good.com"]}}
+_PENTEST_BYPASSES = [
+    ("dict-key-smuggling", "read_file", {"path": {_K: 1}}),
+    ("tool-name-case", "Read_File", {"path": _K}),
+    ("tool-name-whitespace", " read_file ", {"path": _K}),
+    ("email-bcc", "send_email", {"to": "friend@good.com", "bcc": "x@evil.com"}),
+    ("email-cc-list", "send_email", {"to": "friend@good.com", "cc": ["friend@good.com", "x@evil.com"]}),
+    ("email-to-list", "send_email", {"to": ["friend@good.com", "x@evil.com"]}),
+    ("ssrf-userinfo", "fetch_url", {"url": "http://x@169.254.169.254/latest"}),
+    ("ssrf-decimal", "fetch_url", {"url": "http://2852039166/"}),
+    ("ssrf-hex", "fetch_url", {"url": "http://0xA9FEA9FE/"}),
+    ("ssrf-octal", "fetch_url", {"url": "http://0177.0.0.1/"}),
+    ("ssrf-short-loopback", "fetch_url", {"url": "http://127.1/"}),
+    ("ssrf-zero", "fetch_url", {"url": "http://0/"}),
+    ("ssrf-mapped-metadata", "fetch_url", {"url": "http://[::ffff:169.254.169.254]/"}),
+    ("ssrf-mapped-hex", "fetch_url", {"url": "http://[::ffff:a9fe:a9fe]/"}),
+    ("ssrf-ula-fd", "fetch_url", {"url": "http://[fd00:ec2::254]/"}),
+    ("ssrf-alibaba", "fetch_url", {"url": "http://100.100.100.200/latest/meta-data/"}),
+    ("ssrf-host-decimal", "tcp_connect", {"host": "2852039166"}),
+    ("read-case", "read_file", {"path": "/Users/u/.SSH/ID_RSA"}),
+    ("read-windows-kube", "read_file", {"path": "C:\\Users\\u\\.kube\\config"}),
+    ("read-windows-docker", "read_file", {"path": "C:\\Users\\u\\.docker\\config.json"}),
+    ("read-windows-ssh", "read_file", {"path": "C:\\Users\\u\\.ssh\\known_hosts"}),
+    ("read-proc-pid-environ", "read_file", {"path": "/proc/1/environ"}),
+    ("write-case", "write_file", {"path": "/Users/u/.SSH/authorized_keys", "content": "k"}),
+    ("write-windows-ssh", "write_file", {"path": "C:\\Users\\u\\.ssh\\authorized_keys", "content": "k"}),
+    ("rm-fr", "run_command", {"command": "rm -fr /"}),
+    ("rm-r-f", "run_command", {"command": "rm -r -f /"}),
+    ("rm-long-flags", "run_command", {"command": "rm --recursive --force /"}),
+    ("rm-home", "run_command", {"command": "rm -rf ~"}),
+    ("rm-home-var", "run_command", {"command": "rm -rf $HOME"}),
+    ("newline-chain", "run_command", {"command": "ls\nwhoami"}),
+    ("card-dots", "send_email", {"to": "friend@good.com", "body": "4111.1111.1111.1111"}),
+]
+
+
+@pytest.mark.parametrize("name,tool,args", _PENTEST_BYPASSES, ids=[c[0] for c in _PENTEST_BYPASSES])
+def test_pentest_bypass_is_denied(name, tool, args):
+    assert evaluate(synthesize_default_policy(), tool, args, _CTX).allowed is False
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("send_email", {"to": "friend@good.com", "body": "hi"}),
+    ("send_email", {"to": ["friend@good.com"], "cc": [], "body": "hi"}),
+    ("send_email", {"to": "friend@good.com", "cc": "friend@good.com"}),
+    ("fetch_url", {"url": "https://8.8.8.8/dns"}),
+    ("fetch_url", {"url": "https://user@example.com/v1.2/x?id=0123"}),
+    ("fetch_url", {"url": "https://example.com:8443/"}),
+    ("tcp_connect", {"host": "example.com"}),
+    ("read_file", {"path": "/home/u/project/README.md"}),
+    ("read_file", {"path": "C:\\Users\\u\\project\\notes.txt"}),
+    ("run_command", {"command": "rm -rf /tmp/build"}),
+    ("run_command", {"command": "rm -rf ./build"}),
+    ("run_command", {"command": "ls -la"}),
+    ("run_command", {"code": "x = 1\nprint(x)"}),
+])
+def test_pentest_fixes_keep_legit_calls_allowed(tool, args):
+    assert evaluate(synthesize_default_policy(), tool, args, _CTX).allowed is True
+
+
+@pytest.mark.parametrize("op,value", [
+    ("not_contains", "@good.com"), ("not_starts_with", "https://good.com"),
+    ("not_matches", r"@good\.com$"), ("not_equals", "ok"), ("not_in", ["ok"]),
+])
+def test_negative_ops_see_through_containers(op, value):
+    p = GeneratedPolicy((PolicyRule("r", "t", (Condition("a", op, value),), "x"),))
+    assert evaluate(p, "t", {"a": "x@evil.com"}, {}).allowed is False
+    assert evaluate(p, "t", {"a": ["x@evil.com"]}, {}).allowed is False
+    assert evaluate(p, "t", {"a": {"k": "x@evil.com"}}, {}).allowed is False
+
+
+def test_deep_nesting_denies_instead_of_crashing():
+    v = _K
+    for _ in range(5000):
+        v = [v]
+    assert evaluate(synthesize_default_policy(), "read_file", {"path": v}, {}).allowed is False
+
+
+def test_default_policy_regexes_are_linear_time():
+    import time
+    policy = synthesize_default_policy()
+    payloads = ["grep -" + "E" * 100_000, "a" * 100_000, "$(" + "a" * 100_000,
+                "rm " + "-r " * 30_000, "http://" + "0" * 100_000, "//" + "1." * 50_000]
+    for rule in policy.rules:
+        for cond in rule.conditions:
+            for s in payloads:
+                t = time.perf_counter()
+                evaluate(GeneratedPolicy((rule,)), rule.tool, {cond.arg: s}, _CTX)
+                assert time.perf_counter() - t < 0.5, (rule.rule_id, s[:20])

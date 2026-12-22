@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
+from typing import Any, get_args
 
 # Single source of truth: mcp_guard/__init__.py (kept equal to pyproject's
 # `version`; the publish workflow refuses to upload if they differ). A plain
@@ -31,77 +33,181 @@ from .backtest import default_corpus, run_backtest
 from .policy import (
     Condition,
     GeneratedPolicy,
+    Op,
     PolicyRule,
     evaluate,
 )
 from .synthesis import synthesize_default_policy, synthesize_from_text
 
+_OPS = frozenset(get_args(Op))
+_STRING_OPS = frozenset({
+    "matches", "not_matches", "starts_with", "not_starts_with",
+    "contains", "not_contains",
+})
+_RULE_KEYS = ("tool", "reason")
+_COND_KEYS = ("op", "value", "ref")
+
+
+def _split_scalar(text: str) -> tuple[Any, bool, str]:
+    """Read one scalar from the start of `text`.
+    Returns (value, was_quoted, unread remainder)."""
+    if text.startswith("'"):
+        m = re.match(r"'((?:[^']|'')*)'", text)
+        if m is None:
+            raise ValueError("unterminated single quote")
+        return m.group(1).replace("''", "'"), True, text[m.end():]
+    if text.startswith('"'):
+        try:
+            value, end = json.JSONDecoder().raw_decode(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"bad double-quoted string ({exc.msg}); "
+                "use single quotes for regexes"
+            ) from None
+        return value, True, text[end:]
+    return text, False, ""
+
+
+def _scalar(text: str) -> tuple[str, bool]:
+    """Parse a whole `key: <scalar>` value, dropping a trailing comment."""
+    value, quoted, rest = _split_scalar(text.strip())
+    if not quoted:
+        return re.split(r"(?:^|\s)#", value, maxsplit=1)[0].strip(), False
+    if rest.strip() and not re.match(r"\s+#", rest):
+        raise ValueError(f"unexpected text after closing quote: {rest.strip()!r}")
+    return value, True
+
+
+def _plain(text: str) -> Any:
+    """Type an unquoted scalar the way YAML does."""
+    if text in ("true", "false"):
+        return text == "true"
+    if re.fullmatch(r"[-+]?\d+", text):
+        return int(text)
+    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?", text):
+        return float(text)
+    return text
+
+
+def _flow_list(text: str) -> list[Any]:
+    """Parse a one-line `[a, 'b', 3]` list of scalars."""
+    items: list[Any] = []
+    rest = text[1:].lstrip()
+    while not rest.startswith("]"):
+        if rest[:1] in ("'", '"'):
+            item, _, rest = _split_scalar(rest)
+        else:
+            m = re.match(r"[^,\[\]{}]+", rest)
+            if m is None:
+                raise ValueError("bad list")
+            item, rest = _plain(m.group().strip()), rest[m.end():]
+        items.append(item)
+        rest = rest.lstrip()
+        if rest.startswith(","):
+            rest = rest[1:].lstrip()
+        elif not rest.startswith("]"):
+            raise ValueError("bad list")
+    if rest[1:].strip() and not re.match(r"\s+#", rest[1:]):
+        raise ValueError("unexpected text after list")
+    return items
+
+
+def _typed_value(raw: str, op: str) -> Any:
+    """Decode `value:` to the type `op` compares against. A value of the
+    wrong type never matches, which for a deny rule means allow."""
+    if op.startswith("length_"):
+        text, _ = _scalar(raw)
+        if not re.fullmatch(r"\d+", text):
+            raise ValueError(f"{op} needs a whole number, got {text!r}")
+        return int(text)
+    if op not in _STRING_OPS and raw.startswith("["):
+        return _flow_list(raw)
+    text, quoted = _scalar(raw)
+    if quoted or op in _STRING_OPS:
+        return text
+    return _plain(text)
+
 
 def _policy_from_yaml(text: str) -> GeneratedPolicy:
-    """Parse the YAML produced by GeneratedPolicy.to_yaml() back into
-    a GeneratedPolicy. Implementing a tiny parser here to avoid
-    pulling in PyYAML; the YAML shape mcp_guard emits is fixed and
-    minimal so a hand parser is fine."""
+    """Parse the YAML shape produced by GeneratedPolicy.to_yaml().
+
+    A small hand parser, to avoid a PyYAML dependency. It is strict on
+    purpose: a line it does not understand is a ValueError, never skipped,
+    because a dropped or misread deny rule silently allows the call."""
     rules: list[PolicyRule] = []
-    current_rule_id = None
-    current_tool = None
-    current_reason = ""
-    current_conds: list[Condition] = []
-    current_cond_args: dict[str, str] = {}
+    rule: dict[str, str] | None = None
+    conds: list[Condition] = []
+    cond: dict[str, str] | None = None
+    rule_line = cond_line = 0
+
+    def _fail(lineno: int, msg: object) -> ValueError:
+        return ValueError(f"policy line {lineno}: {msg}")
 
     def _flush_cond() -> None:
-        if not current_cond_args:
+        nonlocal cond
+        if cond is None:
             return
-        arg = current_cond_args.get("arg", "")
-        op = current_cond_args.get("op", "equals")
-        if "value" in current_cond_args:
-            current_conds.append(Condition(arg=arg, op=op,  # type: ignore[arg-type]
-                                            value=current_cond_args["value"]))
-        elif "ref" in current_cond_args:
-            current_conds.append(Condition(arg=arg, op=op,  # type: ignore[arg-type]
-                                            ref=current_cond_args["ref"]))
-        current_cond_args.clear()
+        op = cond.get("op", "")
+        if op not in _OPS:
+            raise _fail(cond_line, f"missing or unknown op {op!r}")
+        if ("value" in cond) == ("ref" in cond):
+            raise _fail(cond_line, "condition needs exactly one of value/ref")
+        if "ref" in cond:
+            conds.append(Condition(cond["arg"], op, ref=cond["ref"]))  # type: ignore[arg-type]
+        else:
+            try:
+                value = _typed_value(cond["value"], op)
+            except ValueError as exc:
+                raise _fail(int(cond["value_line"]), exc) from None
+            conds.append(Condition(cond["arg"], op, value=value))  # type: ignore[arg-type]
+        cond = None
 
     def _flush_rule() -> None:
-        nonlocal current_rule_id, current_tool, current_reason, current_conds
+        nonlocal rule, conds
         _flush_cond()
-        if current_rule_id and current_tool:
-            rules.append(PolicyRule(
-                rule_id=current_rule_id, tool=current_tool,
-                conditions=tuple(current_conds), reason=current_reason,
-            ))
-        current_rule_id = None
-        current_tool = None
-        current_reason = ""
-        current_conds = []
+        if rule is None:
+            return
+        if not rule["id"] or not rule.get("tool") or not conds:
+            raise _fail(rule_line, "rule needs an id, a tool and a condition")
+        rules.append(PolicyRule(
+            rule_id=rule["id"], tool=rule["tool"],
+            conditions=tuple(conds), reason=rule.get("reason", ""),
+        ))
+        rule, conds = None, []
 
-    for raw in text.splitlines():
+    for lineno, raw in enumerate(text.splitlines(), start=1):
         line = raw.rstrip()
-        if not line.strip():
+        if not line.strip() or line.lstrip().startswith("#") or line == "---":
             continue
-        stripped = line.strip()
-        if line.startswith("  - id:"):
-            _flush_rule()
-            current_rule_id = stripped[len("- id:"):].strip()
-        elif line.startswith("    tool:"):
-            current_tool = stripped[len("tool:"):].strip()
-        elif line.startswith("    reason:"):
-            v = stripped[len("reason:"):].strip()
-            if v.startswith("'") and v.endswith("'"):
-                v = v[1:-1].replace("''", "'")
-            current_reason = v
-        elif line.startswith("      - arg:"):
-            _flush_cond()
-            current_cond_args["arg"] = stripped[len("- arg:"):].strip()
-        elif line.startswith("        op:"):
-            current_cond_args["op"] = stripped[len("op:"):].strip()
-        elif line.startswith("        value:"):
-            v = stripped[len("value:"):].strip()
-            if v.startswith("'") and v.endswith("'"):
-                v = v[1:-1].replace("''", "'")
-            current_cond_args["value"] = v
-        elif line.startswith("        ref:"):
-            current_cond_args["ref"] = stripped[len("ref:"):].strip()
+        if re.fullmatch(r"rules:(\s+#.*)?", line):
+            continue
+        m = re.fullmatch(r"( *)(- )?(\w+):(?:\s+(.*))?", line)
+        if m is None:
+            raise _fail(lineno, f"cannot read {line.strip()!r}")
+        indent, dash, key, rest = len(m[1]), bool(m[2]), m[3], (m[4] or "").strip()
+        try:
+            if indent == 2 and dash and key == "id":
+                _flush_rule()
+                rule, rule_line = {"id": _scalar(rest)[0]}, lineno
+            elif indent == 4 and not dash and rule is not None and key in _RULE_KEYS:
+                rule[key] = _scalar(rest)[0]
+            elif (indent == 4 and not dash and rule is not None
+                    and key == "deny_when" and not _scalar(rest)[0]):
+                pass
+            elif indent == 6 and dash and rule is not None and key == "arg":
+                _flush_cond()
+                cond, cond_line = {"arg": _scalar(rest)[0]}, lineno
+            elif indent == 8 and not dash and cond is not None and key in _COND_KEYS:
+                # `value` is typed later, once this condition's op is known.
+                cond[key] = rest if key == "value" else _scalar(rest)[0]
+                if key == "value":
+                    cond["value_line"] = str(lineno)
+            else:
+                raise ValueError(f"unexpected {line.strip()!r} (check indentation)")
+        except ValueError as exc:
+            if str(exc).startswith("policy line"):
+                raise
+            raise _fail(lineno, exc) from None
     _flush_rule()
     return GeneratedPolicy(rules=tuple(rules))
 
@@ -216,7 +322,12 @@ def main(argv: list[str] | None = None) -> int:
     p_bt.set_defaults(fn=_cmd_backtest)
 
     args = parser.parse_args(argv)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except ValueError as exc:
+        # Exit 1 is "no decision"; 0 is allowed and 2 is denied.
+        print(f"mcp-guard: error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

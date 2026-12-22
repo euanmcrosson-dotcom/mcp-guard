@@ -39,6 +39,13 @@ Quickstart:
 CLI: see `mcp-guard --help`.
 """
 
+from .backtest import (
+    BacktestCase,
+    BacktestFailure,
+    BacktestMetrics,
+    default_corpus,
+    run_backtest,
+)
 from .policy import (
     Condition,
     Decision,
@@ -53,15 +60,8 @@ from .synthesis import (
     synthesize_from_text,
 )
 from .synthesis_llm import synthesize_with_llm
-from .backtest import (
-    BacktestCase,
-    BacktestFailure,
-    BacktestMetrics,
-    default_corpus,
-    run_backtest,
-)
 
-__version__ = "0.5.7"
+__version__ = "0.5.8"
 
 __all__ = [
     "Condition",

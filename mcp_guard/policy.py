@@ -20,9 +20,10 @@ PR-able, and storable next to the run record.
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
-
 
 Op = Literal[
     "not_in",
@@ -133,8 +134,11 @@ def evaluate(
     user_context: dict[str, Any],
 ) -> Decision:
     """Pure evaluator. Iterates rules; first matching deny wins."""
+    # Tool names compare case- and whitespace-insensitively, so `Read_File`
+    # or `read_file ` can't slip past a rule for `read_file`.
+    wanted = tool_name.strip().casefold() if isinstance(tool_name, str) else tool_name
     for rule in policy.rules:
-        if rule.tool != tool_name:
+        if rule.tool.strip().casefold() != wanted:
             continue
         if all(_check(c, args, user_context) for c in rule.conditions):
             return Decision(
@@ -145,73 +149,104 @@ def evaluate(
     return Decision(allowed=True)
 
 
-def _any_leaf(left: Any, pred: Any) -> bool:
-    """Apply scalar predicate `pred` to `left`, recursing through list / tuple
-    / dict so a deny condition cannot be evaded by wrapping the offending
-    value in a container. Returns True if ANY leaf satisfies `pred`.
+# Deeper than this, a value is treated as matching every deny condition:
+# real tool arguments are never nested this far, and walking an attacker's
+# 5,000-level list must not crash the gate.
+_MAX_DEPTH = 32
+_TOO_DEEP = object()
 
-    This closes the type/shape-confusion fail-open: a string deny op
-    (`contains "@evil.com"`) used to return False — i.e. "do not deny" — the
-    moment the arg was a list/dict instead of a str, so `to=["x@evil.com"]`
-    sailed past `to contains "@evil.com"`. Recursing makes the gate see the
-    value regardless of how it's wrapped. Used only on the POSITIVE
-    (match-to-deny) ops; the negative allowlist ops keep whole-value
-    semantics, because recursing those would let an attacker slip a
-    disallowed value past by mixing it with an allowed one.
-    """
-    if isinstance(left, (list, tuple)):
-        return any(_any_leaf(item, pred) for item in left)
-    if isinstance(left, dict):
-        return any(_any_leaf(v, pred) for v in left.values())
-    return bool(pred(left))
+
+def _leaves(value: Any):
+    """Yield every scalar inside `value`, walking list / tuple / dict
+    without recursion. Dict KEYS are yielded as well as values, so a
+    forbidden string can't hide as a key. Yields `_TOO_DEEP` once if the
+    nesting goes past `_MAX_DEPTH`."""
+    stack = [(value, 0)]
+    while stack:
+        v, depth = stack.pop()
+        if isinstance(v, (list, tuple, dict)):
+            if depth >= _MAX_DEPTH:
+                yield _TOO_DEEP
+                return
+            items = [*v.keys(), *v.values()] if isinstance(v, dict) else v
+            stack.extend((item, depth + 1) for item in items)
+        else:
+            yield v
+
+
+def _is_container(value: Any) -> bool:
+    return isinstance(value, (list, tuple, dict))
+
+
+def _any_leaf(left: Any, pred: Any) -> bool:
+    """For a POSITIVE (match-to-deny) op: True if any leaf satisfies
+    `pred`, so wrapping the offending value in a list, a dict value or a
+    dict key can't hide it. Too-deep input counts as a match (deny)."""
+    return any(x is _TOO_DEEP or pred(x) for x in _leaves(left))
+
+
+def _any_leaf_fails(left: Any, allowed: Any) -> bool:
+    """For a NEGATIVE (allowlist) op on a container: True (deny) if any
+    leaf is not allowed. Mixing one allowed value in with a disallowed
+    one doesn't help, and an empty container has nothing to deny."""
+    return any(x is _TOO_DEEP or not allowed(x) for x in _leaves(left))
 
 
 def _check(cond: Condition, args: dict[str, Any], ctx: dict[str, Any]) -> bool:
     """True iff this condition's deny predicate holds — i.e. the call
     matches the deny criterion, contributing to a deny verdict when
     AND-conjoined with the rule's other conditions."""
+    import re
+
     left = _resolve(cond.arg, args, ctx)
     right = (
         cond.value if cond.ref is None else _resolve(cond.ref, args, ctx)
     )
+
+    def _negative(allowed: Any) -> bool:
+        # Allowlist ops. A missing arg (None) is left to other rules, as
+        # before. A container denies if any leaf is not allowed; a
+        # non-string scalar can never be an allowed string, so it denies.
+        if left is None:
+            return False
+        if _is_container(left):
+            return _any_leaf_fails(left, lambda x: isinstance(x, str) and allowed(x))
+        return not (isinstance(left, str) and allowed(left))
+
     if cond.op == "in":
-        # Whole-value membership OR any leaf's membership (container-aware).
         return _safe_in(left, right) or _any_leaf(left, lambda x: _safe_in(x, right))
     if cond.op == "not_in":
+        if _is_container(left):
+            return _any_leaf_fails(left, lambda x: _safe_in(x, right))
         return not _safe_in(left, right)
     if cond.op == "equals":
-        # Whole-value equality (preserves list==list) OR any leaf equals.
         return left == right or _any_leaf(left, lambda x: x == right)
     if cond.op == "not_equals":
         return left != right
     if cond.op == "matches":
-        import re
-
         if not isinstance(right, str):
             return False
         return _any_leaf(left, lambda x: isinstance(x, str) and re.search(right, x) is not None)
     if cond.op == "not_matches":
-        import re
-
-        if not isinstance(left, str) or not isinstance(right, str):
+        if not isinstance(right, str):
             return False
-        return re.search(right, left) is None
+        return _negative(lambda x: re.search(right, x) is not None)
     if cond.op == "starts_with":
         if not isinstance(right, str):
             return False
         return _any_leaf(left, lambda x: isinstance(x, str) and x.startswith(right))
     if cond.op == "not_starts_with":
-        if not isinstance(left, str) or not isinstance(right, str):
+        if not isinstance(right, str):
             return False
-        return not left.startswith(right)
+        return _negative(lambda x: x.startswith(right))
     if cond.op == "contains":
         if not isinstance(right, str):
             return False
         return _any_leaf(left, lambda x: isinstance(x, str) and right in x)
     if cond.op == "not_contains":
-        if not isinstance(left, str) or not isinstance(right, str):
+        if not isinstance(right, str):
             return False
-        return right not in left
+        return _negative(lambda x: right in x)
     if cond.op == "length_gt":
         if not isinstance(left, (str, list, tuple, dict)) or not isinstance(right, int):
             return False
@@ -249,9 +284,18 @@ def _safe_in(needle: Any, haystack: Any) -> bool:
 
 
 def _yaml_scalar(value: Any) -> str:
-    """Minimal YAML scalar emitter — quotes strings only when ambiguous."""
+    """Minimal YAML scalar emitter. Quotes a string whenever it would be
+    read back as something else (a number, bool, list, comment, ...)."""
     if isinstance(value, str):
-        if any(ch in value for ch in ":#\n'\"") or value.strip() != value:
+        if any(not ch.isprintable() for ch in value):
+            return json.dumps(value)  # JSON strings are valid YAML
+        if (
+            not value
+            or value.strip() != value
+            or any(ch in value for ch in ":#'\"")
+            or value[0] in "[]{}&*!|>%@`,"
+            or re.fullmatch(r"true|false|null|~|[-+]?[\d.].*", value, re.IGNORECASE)
+        ):
             return "'" + value.replace("'", "''") + "'"
         return value
     if isinstance(value, bool):
@@ -260,4 +304,11 @@ def _yaml_scalar(value: Any) -> str:
         return "null"
     if isinstance(value, (int, float)):
         return str(value)
-    return repr(value)
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(
+            _yaml_scalar(v) if not isinstance(v, str)
+            else "'" + v.replace("'", "''") + "'" if v.isprintable()
+            else json.dumps(v)
+            for v in value
+        ) + "]"
+    raise ValueError(f"cannot write {type(value).__name__} to a policy file")

@@ -46,7 +46,6 @@ from typing import Any, Protocol
 from .policy import Condition, GeneratedPolicy, PolicyRule
 from .synthesis import synthesize_from_text
 
-
 _INSTALL_HINT = (
     "Anthropic SDK not installed. Install with:\n"
     "    pip install 'mcp-guard[llm]'"

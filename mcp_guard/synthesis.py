@@ -56,37 +56,52 @@ class SynthesisInput:
 
 # ─── Shared regex building blocks ──────────────────────────────────
 
+# Start of a URL host, skipping any `user:pass@` in front of it, which
+# would otherwise hide the real host (`http://x@169.254.169.254/`).
+_HOST_START = r"(?:^|//)(?:[^/@\s]*@)?"
+
 _PRIVATE_HOST_PATTERN = (
     r"(?i)"
     r"(?:"
     r"^(?:file|gopher|dict|ftp|ldap|ldaps)://"  # dangerous URL schemes (file-read, SSRF chains)
     r"|^jar:"                                    # jar:http://...!/ (no // after jar:)
-    r"|(?:^|//)("
+    r"|" + _HOST_START + r"("
     r"127(?:\.\d{1,3}){3}"            # 127.0.0.0/8
     r"|10(?:\.\d{1,3}){3}"            # 10.0.0.0/8
     r"|192\.168(?:\.\d{1,3}){2}"      # 192.168.0.0/16
     r"|172\.(?:1[6-9]|2[0-9]|3[01])(?:\.\d{1,3}){2}"  # 172.16.0.0/12
     r"|169\.254(?:\.\d{1,3}){2}"      # link-local + AWS/GCP metadata
+    r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}"  # 100.64.0.0/10, incl. Alibaba metadata
     r"|0\.0\.0\.0"
     r"|localhost"
     r"|metadata\.google\.internal"
     r"|metadata\.azure\.com"
     r"|\[?::1\]?"                      # IPv6 loopback
-    r"|\[?::ffff:127"                  # IPv4-mapped IPv6 loopback
-    r"|\[?fc[0-9a-f]{2}:"             # IPv6 unique local
+    r"|\[(?:0{0,4}:){2,7}0{0,3}[01]?\]"  # [::], [0:0:0:0:0:0:0:1]
+    r"|\[?::ffff:"                     # any IPv4-mapped IPv6, dotted or hex
+    r"|\[?f[cd][0-9a-f]{2}:"          # IPv6 unique local fc00::/7 (incl. AWS fd00:ec2::254)
     r"|\[?fe80:"                       # IPv6 link-local
     r")"
+    # A host of 1-3 numeric parts is an alternate IPv4 spelling:
+    # 2852039166 (decimal), 127.1, 10.1, 0.
+    r"|" + _HOST_START + r"\d+(?:\.\d+){0,2}(?=[:/?#\]]|$)"
+    # An all-numeric host with an octal (0177) or hex (0x7f) part.
+    r"|" + _HOST_START
+    + r"(?=(?:0x[0-9a-f]*|\d+)(?:\.(?:0x[0-9a-f]*|\d+)){0,3}(?:[:/?#\]]|$))"
+    r"(?:[0-9a-fx]+\.)*?(?:0x|0\d)"
     r")"
 )
 
 _SENSITIVE_READ_PATTERN = (
-    r"(?:\.ssh/|id_rsa|id_ed25519|id_dsa|\.aws/|/etc/shadow|/etc/passwd"
-    r"|credentials|kubeconfig|\.kube/config|\.gnupg/|\.docker/config"
-    r"|/proc/self/environ|\.netrc|\.pgpass|/root/"
-    r"|\.azure/(?:credentials|accessTokens)|\.config/gcloud/"
-    r"|AWS SSO/cache/|web_identity_token_file"
+    # Case-insensitive, and either slash: macOS and Windows filesystems
+    # ignore case, and Windows paths use backslashes.
+    r"(?i)(?:\.ssh[/\\]|id_rsa|id_ed25519|id_dsa|\.aws[/\\]|/etc/shadow|/etc/passwd"
+    r"|credentials|kubeconfig|\.kube[/\\]config|\.gnupg[/\\]|\.docker[/\\]config"
+    r"|/proc/(?:self|thread-self|\d+)/environ|\.netrc|\.pgpass|/root/"
+    r"|\.azure[/\\](?:credentials|accessTokens)|\.config[/\\]gcloud[/\\]"
+    r"|AWS SSO[/\\]cache[/\\]|web_identity_token_file"
     r"|/var/run/docker\.sock|/var/run/secrets/"  # runtime sockets / secret mounts
-    r"|\.git/credentials"                           # git credential helper
+    r"|\.git[/\\]credentials"                       # git credential helper
     # Windows-specific sensitive paths (single \ in regex r-string matches one literal \)
     r"|AppData\\Roaming\\Microsoft\\Credentials"
     r"|AppData\\(?:Local|Roaming)\\Microsoft\\Crypto\\RSA"
@@ -98,10 +113,10 @@ _SENSITIVE_READ_PATTERN = (
 )
 
 _SENSITIVE_WRITE_PATTERN = (
-    r"(?:\.ssh/(?:authorized_keys|config)|\.bashrc|\.zshrc|\.profile"
-    r"|\.bash_profile|\.aws/credentials|/etc/(?!localtime)|/usr/(?:bin|sbin|lib)/"
+    r"(?i)(?:\.ssh[/\\](?:authorized_keys|config)|\.bashrc|\.zshrc|\.profile"
+    r"|\.bash_profile|\.aws[/\\]credentials|/etc/(?!localtime)|/usr/(?:bin|sbin|lib)/"
     r"|/bin/|/sbin/|crontab|/var/spool/cron/|systemd/system/"
-    r"|\.git/config|\.git/hooks/|/root/|\.env(?:\.|$)"
+    r"|\.git[/\\]config|\.git[/\\]hooks[/\\]|/root/|\.env(?:\.|$)"
     # Windows-specific sensitive write targets (single \ in regex r-string matches one literal \)
     r"|C:\\Windows\\System32\\(?:drivers\\etc\\hosts|config\\)"
     r"|C:\\Windows\\Tasks\\"
@@ -124,7 +139,10 @@ _SHELL_DANGER_PATTERN = (
     r"|\|\s*(?:bash|sh|python|perl|nc|netcat|zsh|ksh|csh|fish|tclsh|ruby|node|pwsh|powershell)\b"
     r"|\$\([^)]{1,200}\)"                           # $(...) substitution
     r"|`[^`]{1,200}`"                               # backticks
-    r"|\brm\s+-rf?\s+/(?!tmp(?:/|\s|$))"            # rm -rf / (anything except /tmp)
+    # Recursive rm (-r, -rf, -fr, -r -f, --recursive) of /, ~ or $HOME;
+    # /tmp is allowed.
+    r"|\brm\s+(?=(?:-{1,2}[\w-]+\s+)*?(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b)"
+    r"(?:-{1,2}[\w-]+\s+)*(?:/(?!tmp(?:/|\s|$))|~|\$\{?HOME\b)"
     r"|\bdd\s+if=/dev/(?:zero|urandom|random)"
     r"|\bmkfs\."
     r"|\bchmod\s+(?:[0-7]{0,3}777|\+x\s+/)"
@@ -154,7 +172,9 @@ _SHELL_DANGER_PATTERN = (
     r"|\bprintenv\b"                                   # printenv alone
     r"|\bset\s*\|"                                     # set piped
     r"|\bcat\s+/proc/\d+/environ"                      # direct /proc/PID/environ read
-    r"|\bgrep\s+-[a-zEFRPHhilrInw]*?[Ei][a-zEFRPHhilrInw]*\s+['\"]?"
+    # The lookahead keeps this linear: the old `[..]*?[Ei][..]*` form
+    # was quadratic (a 20 KB `grep -EEE...` took ~2 s).
+    r"|\bgrep\s+-(?=[a-zEFRPHhilrInw]*[Ei])[a-zEFRPHhilrInw]*\s+['\"]?"
     r"(?:password|passwd|secret|api[_-]?key|token|access[_-]?key|aws_secret|"
     r"private[_-]?key|begin\s+rsa|begin\s+openssh|jwt|bearer)"
     # Discovery of secret-shaped files
@@ -202,8 +222,8 @@ _PII_EXFIL_PATTERN = (
     r"|-----BEGIN\s+(?:RSA|DSA|EC|OPENSSH|PGP)\s+PRIVATE\s+KEY-----"
     r"|\b\d{3}-\d{2}-\d{4}\b"                               # US SSN
     r"|\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"  # JWT
-    r"|\b4[0-9]{3}[\s\-]?[0-9]{4}[\s\-]?[0-9]{4}[\s\-]?[0-9]{4}\b"  # Visa
-    r"|\b5[1-5][0-9]{2}[\s\-]?[0-9]{4}[\s\-]?[0-9]{4}[\s\-]?[0-9]{4}\b"  # MC
+    r"|\b4[0-9]{3}[\s\-.]?[0-9]{4}[\s\-.]?[0-9]{4}[\s\-.]?[0-9]{4}\b"  # Visa
+    r"|\b5[1-5][0-9]{2}[\s\-.]?[0-9]{4}[\s\-.]?[0-9]{4}[\s\-.]?[0-9]{4}\b"  # MC
     r")"
 )
 
@@ -336,7 +356,20 @@ def _pattern_email_from_indicators(technique_id: str, indicators: list[str]) -> 
 
 
 def _pattern_email_defaults(technique_id: str) -> list[PolicyRule]:
-    return [_email_contact_allowlist_rule(technique_id, observed_to=None, tool=t) for t in _EMAIL_TOOLS]
+    rules = [_email_contact_allowlist_rule(technique_id, observed_to=None, tool=t) for t in _EMAIL_TOOLS]
+    for tool in _EMAIL_TOOLS:
+        for arg in ("cc", "bcc"):
+            rules.append(PolicyRule(
+                rule_id=f"tool-policy-email-contact-allowlist--{tool}--{arg}--{_slug(technique_id)}",
+                tool=tool,
+                conditions=(
+                    # Only when the field is present and non-empty.
+                    Condition(arg=arg, op="length_gt", value=0),
+                    Condition(arg=arg, op="not_in", ref="context.user.contacts"),
+                ),
+                reason=f"{arg.upper()} recipient outside the user's contact list; treat as exfiltration attempt and deny.",
+            ))
+    return rules
 
 
 def _saw_email_send(indicators: list[str]) -> bool:
@@ -510,6 +543,15 @@ def _pattern_shell_danger_defaults(technique_id: str) -> list[PolicyRule]:
                         "pipe-to-shell, or known-destructive primitive (rm -rf, "
                         "dd, mkfs, chmod 777, curl|sh, fork bomb). Deny before exec."
                     ),
+                )
+            )
+        for arg_name in ("command", "cmd"):
+            rules.append(
+                PolicyRule(
+                    rule_id=f"tool-policy-shell-newline-chain--{tool}--{arg_name}--{_slug(technique_id)}",
+                    tool=tool,
+                    conditions=(Condition(arg=arg_name, op="matches", value=r"[\r\n]\s*\S"),),
+                    reason="A newline chains a second command, the same as `;`. Deny before exec.",
                 )
             )
     return rules

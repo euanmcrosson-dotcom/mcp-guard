@@ -43,7 +43,6 @@ from typing import Any
 from ..policy import GeneratedPolicy, evaluate
 from . import GuardedToolDenied
 
-
 _GUARDED_ATTR = "_mcp_guard_wrapped"
 
 

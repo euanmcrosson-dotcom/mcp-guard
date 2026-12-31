@@ -31,7 +31,6 @@ from typing import Any, Literal
 
 from .policy import GeneratedPolicy, evaluate
 
-
 Expectation = Literal["allow", "deny"]
 
 

@@ -61,7 +61,7 @@ from .synthesis import (
 )
 from .synthesis_llm import synthesize_with_llm
 
-__version__ = "0.5.8"
+__version__ = "0.5.9"
 
 __all__ = [
     "Condition",

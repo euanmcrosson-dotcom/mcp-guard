@@ -24,16 +24,22 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Linux builds run in Debian 11 (glibc 2.31). PyInstaller bundles the
+          # build host's libpython, so an ubuntu-latest build needed GLIBC_2.38
+          # and 0.5.8 would not start on Ubuntu 22.04, Debian 12 or RHEL 9.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+            container: python:3.12-bullseye
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
+            container: python:3.12-bullseye
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
@@ -43,8 +49,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # On workflow_dispatch, build the requested tag, not the dispatching branch.
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - uses: actions/setup-python@v5
+        if: matrix.container == ''
         with:
           python-version: "3.12"
 
@@ -121,6 +131,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # On workflow_dispatch, build the requested tag, not the dispatching branch.
+          ref: ${{ github.event.inputs.tag || github.ref }}
 
       - uses: actions/download-artifact@v4
         with:

@@ -6,6 +6,16 @@ by [Keep a Changelog](https://keepachangelog.com/); versioning follows
 
 ## [Unreleased]
 
+## [0.5.9] — 2027-01-01
+
+### Fixed
+
+- **Linux binaries now start on glibc older than 2.38.** The PyInstaller build
+  ran on ubuntu-latest and bundled a libpython needing GLIBC_2.38, so the 0.5.8
+  binary (and `capframe guard`) exited 255 on Ubuntu 22.04, Debian 12 and
+  RHEL 9. Linux binaries are now built in Debian 11 (glibc 2.31). No code
+  changes; the PyPI package is unaffected.
+
 ## [0.5.8] — 2026-12-20
 
 ### Security

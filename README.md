@@ -146,6 +146,13 @@ mcp-guard evaluate policy.yaml send_email '{"to":"attacker@evil.com"}' \
 mcp-guard backtest policy.yaml
 ```
 
+> **Windows PowerShell 5.1:** it strips bare `"` from arguments passed to native
+> programs, so the JSON arrives as `{to:attacker@evil.com}` and `evaluate`
+> fails with `Expecting property name enclosed in double quotes`. Escape the
+> inner quotes, in both the args and `--user-context`:
+> `mcp-guard evaluate policy.yaml send_email '{\"to\":\"attacker@evil.com\"}'`.
+> On macOS and Linux shells, use the form shown above.
+
 ## Wiring into your agent
 
 The evaluator is pure, so you can wire it anywhere — most
